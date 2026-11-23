@@ -4,7 +4,10 @@ from datetime import datetime,timezone,timedelta,date
 from decimal import Decimal
 import hashlib,json
 from pathlib import Path
-from app.market import snapshot,parse_time,expected_completed_market_session
+from app.market import (
+    MARKET_OBSERVATION_LIMIT, eligible, expected_completed_market_session, parse_time,
+    reviewed_market_observations,
+)
 from app.market_calendar import NY
 from app.market_calendar import is_expected_market_session
 from app.market_catalysts import CALENDAR_PROVIDERS,catalyst_calendar
@@ -218,7 +221,8 @@ async def generate_risk_brief(store, *, refresh_sources=True, force=False, inclu
         from app.market_macro import refresh_macro
         source_results=await refresh_macro(store,force=force)
     now=datetime.now(timezone.utc)
-    market=await snapshot(store,as_of=now,mode='live')
+    observations = await reviewed_market_observations(store, as_of=now)
+    market = {"observations": [row for row in observations if eligible(row, now, "live")][:MARKET_OBSERVATION_LIMIT]}
     from app.market_macro import PROVIDERS
     latest=[]
     for provider in PROVIDERS:

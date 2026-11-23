@@ -25,6 +25,7 @@ from app.store import get_store
 from app.pipeline_control import require_pipeline_enabled
 
 PUBLIC_REQUESTS = deque()
+MARKET_OBSERVATION_LIMIT = 150
 
 FAMILIES = {
     "ai_credit": "AI credit and financing",
@@ -202,15 +203,9 @@ def radar(observations: list[dict], *, as_of: datetime, mode: str) -> dict:
     }
 
 
-async def snapshot(store, *, as_of: datetime, mode: str) -> dict:
-    """Bounded query, and no per-user portfolio fields or private geop records."""
+async def reviewed_market_observations(store, *, as_of: datetime) -> list[dict]:
     observations = await store.rows("market_observations", limit=250)
-    assessments = await store.rows("market_assessments", limit=100)
-    feed_runs = await store.rows("market_feed_runs", limit=12)
     amendments = await store.rows("market_source_amendments", limit=100)
-    watch_records = await store.rows("market_watch_signals", limit=80)
-    technical_records = await store.rows("market_technical_snapshots", limit=20)
-    forward_records = await store.rows("market_technical_outcomes", limit=40)
     # Apply only corrections/retractions actually recorded by the historical cutoff.
     # Original records remain immutable in the database for forensic inspection.
     corrections = {}
@@ -231,6 +226,17 @@ async def snapshot(store, *, as_of: datetime, mode: str) -> dict:
             if amendment["amendment_kind"] == "retraction":
                 continue
         effective.append(entry)
+    return effective
+
+
+async def snapshot(store, *, as_of: datetime, mode: str) -> dict:
+    """Bounded query, and no per-user portfolio fields or private geop records."""
+    effective = await reviewed_market_observations(store, as_of=as_of)
+    assessments = await store.rows("market_assessments", limit=100)
+    feed_runs = await store.rows("market_feed_runs", limit=12)
+    watch_records = await store.rows("market_watch_signals", limit=80)
+    technical_records = await store.rows("market_technical_snapshots", limit=20)
+    forward_records = await store.rows("market_technical_outcomes", limit=40)
     valid = [o for o in effective if eligible(o, as_of, mode)]
     latest_by_metric = {}
     for o in valid:
@@ -383,7 +389,7 @@ async def snapshot(store, *, as_of: datetime, mode: str) -> dict:
     return {
         "desk": "market", "as_of": as_of.isoformat(), "mode": mode,
         "radar": radar(effective, as_of=as_of, mode=mode),
-        "observations": valid[:150],
+        "observations": valid[:MARKET_OBSERVATION_LIMIT],
         "latest_metrics": list(latest_by_metric.values())[:40],
         "feed_health": feed_health,
         "scenarios": latest_scenarios,

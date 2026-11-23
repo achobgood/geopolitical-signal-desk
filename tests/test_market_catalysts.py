@@ -64,15 +64,77 @@ def test_brief_reads_each_provider_so_frequent_captures_cannot_evict_a_slow_cale
  p=parse_bea_calendar(feed(event()),captured_at=NOW);requests=[]
  class Store:
   async def rows(self,table,**kwargs):
+   if table=='market_observations':return market()['observations']
+   if table=='market_source_amendments':return []
    requests.append(kwargs['filters'])
    assert table=='market_macro_captures'
    return [capture(1,p)]if kwargs['filters']['provider']=='eq.bea_release_calendar'else[]
   async def rpc(self,name,body):
    if name=='market_macro_health_v1':return []
    assert name=='market_record_risk_brief_v1';return {'id':8,'generated_at':NOW.isoformat(),'payload':body['p']}
- async def snapshot(*args,**kwargs):return market()
  async def geo(*args,**kwargs):return []
- monkeypatch.setattr(risk,'snapshot',snapshot);monkeypatch.setattr(risk,'_geopolitical_market_context',geo)
+ monkeypatch.setattr(risk,'_geopolitical_market_context',geo)
  result=asyncio.run(risk.generate_risk_brief(Store(),refresh_sources=False))
  assert {x['provider']for x in requests}=={'eq.'+x for x in macro.PROVIDERS}
  assert result['brief']['catalyst_calendar']['sources'][0]['capture_id']==1
+
+
+def test_risk_brief_reads_only_dashboard_observations_with_same_cutoff(monkeypatch):
+    from app import market_risk as risk
+    from app.market import snapshot
+    from test_market_macro_risk import observed
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz):
+            return NOW.astimezone(tz)
+
+    async def geo(store, as_of):
+        return []
+
+    class Store:
+        def __init__(self):
+            self.reads = []
+
+        async def rows(self, table, *, limit, **kwargs):
+            self.reads.append((table, limit))
+            if table == 'market_observations':
+                return [dict(observed('vix_daily_close', '20', id=155), collected_at='2026-11-07T00:00:00Z')] + [
+                    observed('vix_daily_close', '20', id=i) for i in range(154, 0, -1)
+                ]
+            if table == 'market_source_amendments':
+                return [
+                    {'observation_id': 154, 'amendment_kind': 'retraction',
+                     'reviewed_at': '2026-11-06T17:00:00Z', 'rationale': 'Retracted'},
+                    {'observation_id': 153, 'amendment_kind': 'canonical_link',
+                     'reviewed_at': '2026-11-06T17:00:00Z', 'rationale': 'Canonical source',
+                     'corrected_source_url': 'https://example.org/corrected'},
+                ]
+            return []
+
+        async def rpc(self, name, args):
+            if name == 'market_macro_health_v1':
+                return []
+            assert name == 'market_record_risk_brief_v1'
+            return {'id': 9, 'generated_at': NOW.isoformat(), 'payload': args['p']}
+
+    monkeypatch.setattr(risk, 'datetime', FrozenDatetime)
+    monkeypatch.setattr(risk, '_geopolitical_market_context', geo)
+    dashboard = asyncio.run(snapshot(Store(), as_of=NOW, mode='live'))
+    captured = []
+    build_brief = risk.build_brief
+
+    def capture_observations(market, *args, **kwargs):
+        captured.extend(market['observations'])
+        return build_brief(market, *args, **kwargs)
+
+    monkeypatch.setattr(risk, 'build_brief', capture_observations)
+    store = Store()
+    asyncio.run(risk.generate_risk_brief(store, refresh_sources=False))
+    assert captured == dashboard['observations']
+    assert len(captured) == 150
+    assert captured[0]['id'] == 153
+    assert captured[0]['source_url'] == 'https://example.org/corrected'
+    assert [read for read in store.reads if read[0] != 'market_macro_captures'] == [
+        ('market_observations', 250), ('market_source_amendments', 100),
+    ]
