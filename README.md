@@ -39,11 +39,13 @@ All API/data/schema/readiness endpoints require an independent token. `/health` 
 | POST, GET | `/v1/leads` | Ingest raw public leads; list with `limit` and `before` |
 | GET | `/v1/leads/{id}` | Lead, evidence, assessments, decisions, relations (bounded to 50 per section) |
 | POST, GET | `/v1/assessments` | Append analytic hypotheses, alternatives, counterevidence, baseline comparison and falsification criteria |
+| GET | `/v1/assessments/{id}` | Read one complete stored assessment |
 | POST | `/v1/decisions` | Record an explicit alert/watch/correction decision and threshold; sends no message |
 | POST | `/v1/relations` | Human-reasoned support, contradiction, duplicate or independence relation |
 | GET | `/v1/collection-runs` | Bounded run history with counts and failures |
 | GET | `/v1/audit-events` | Append-only API write history |
-| GET | `/v1/desk/snapshot` | Bounded read of leads, clusters, relations, assessments, baselines and collection status |
+| GET | `/v1/desk/snapshot` | Bounded desk read with provider status and errors for recent pipeline runs |
+| GET | `/v1/pipeline/runs/{id}` | Read one complete pipeline run, including retained analytical details |
 | POST | `/v1/collect/federal-reserve` | Collect up to 20 official economic RSS headlines |
 
 All list routes use descending integer ID cursors (`before`). The shared key identifies one server operator, not individual end users. Responses are not cached; body size is bounded to 64 KiB and authenticated API traffic to 120 requests/minute per process. This single-instance guard is not a distributed abuse-prevention service.
@@ -72,6 +74,8 @@ Callers must review content before attesting `safety_reviewed`. Do not ingest pr
 ## Persistence and schema reconciliation
 
 The inspected database had ten empty tables, RLS enabled, no end-user policies, a unique `leads.canonical_key`, and service-role-only table privileges. Existing bigint IDs, foreign keys, and names are preserved; no ORM recreates them. `db/schema-before.json` records the inspected structure, without data.
+
+Apply `supabase/migrations/20261123151000_pipeline_synthesis_storage.sql` before deploying code that uses compact pipeline receipts. Existing runs are read directly. New runs reference immutable synthesis packets and dispositions, which the detail API restores in order. If a rollout fails before the first compact write, the previous app can run with the additive migration in place. After a compact write, retain the detail and synthesis baseline readers and both archive tables when rolling back the write path. The old inline writer can still finish new runs, and the retained readers handle both formats.
 
 `db/ingestion_v1.sql` is the additive change applied with the Supabase migration tool as `signal_desk_ingestion_v1`: provenance/analysis fields, idempotency indexes, four invoker-rights RPCs, and an eleventh table `audit_events`. `db/audit_privileges.sql` was then applied as `signal_desk_audit_privileges` to remove Supabase creation-time default write/delete privileges from the audit table. No `SECURITY DEFINER`, end-user policy, or additional database is introduced. Functions explicitly revoke `PUBLIC`, `anon`, and `authenticated` execution and grant only `service_role`. The application cannot update/delete audit events. An owner or leaked service credential can still bypass application controls; this is not a tamper-proof external ledger.
 
@@ -186,3 +190,43 @@ Financial routes use a **separate owner-finance credential**, backed by a privat
 Manual values are user-reported, dated and explicitly sourced, not synchronized or reconciled with Fidelity/ChatGPT Finances. No holdings or balances from chat context are automatically transferred. Repeated saves reuse an immutable request identity. Unknown issuer composition is never normalized to100%, cash is not shocked as equity, stale/missing classifications remain visible, and scenarios are assumptions rather than forecasts. Aligned price history is required for covariance, beta, volatility and drawdown; no actual personal historical performance is inferred from today's basket.
 
 Working issuer research sources are scoped to the owner's personal research. BlackRock/iShares IXN and IOO full-file personal downloads retain source dates/notices. Vanguard automated facts/holdings and Invesco automated holdings are blocked by verified access restrictions pending an authorized source; no top-ten substitution is used. Missing licensed stock history or SEC contact identity yields independent section errors and never invented charts, price levels, statements, consensus or DCF values. Brokerage execution is disabled.
+
+### Pipeline controls and usage
+
+The web service starts in read-only mode. Only an explicit
+`PIPELINE_ENABLED=true` in the Render environment enables authenticated
+writes and worker entry points. Unset, invalid and false values keep them
+disabled. Existing credentials, read permissions and liveness checks remain
+independent. When paused, authenticated write attempts return HTTP 503 with
+`pipeline_disabled`; scheduler credentials are still checked first. The
+database has an independent owner-only `private.signal_desk_pipeline_control`
+switch that defaults to false and guards the three dispatchers and direct
+market watch evaluator. After disabling both gates, keep the four existing
+cron jobs installed and mark them inactive.
+
+Owner API credentials can read `GET /v1/admin/usage` during an outage or
+shutdown. It reports process-local UTC daily request/response totals and
+per-table or RPC counts, status codes, remaining quota cooldown and the 20 most
+recent run summaries. Response bytes are HTTP body bytes downloaded by httpx
+and decoded bytes are reported separately. This is not the Supabase billing
+ledger. Restarts reset process-local counters. No credentials, URL parameters,
+source content, or portfolio details are collected for this endpoint.
+
+| Setting | Default |
+|---|---:|
+| `SIGNAL_DESK_MAX_ROWS` | 500 rows per table GET |
+| `SIGNAL_DESK_MAX_RESPONSE_BYTES` | 10 MiB decoded response |
+| `SIGNAL_DESK_MAX_RUN_REQUESTS` | 600 work requests per tracked run |
+| `SIGNAL_DESK_MAX_RUN_BYTES` | 12 MiB response bytes per tracked run |
+| `SIGNAL_DESK_MAX_RUN_SECONDS` | 180 seconds per tracked run |
+| `SIGNAL_DESK_MAX_DAILY_BYTES` | 120 MiB of observed daily response bytes |
+| `SIGNAL_DESK_QUOTA_PAUSE_SECONDS` | 86,400 seconds after HTTP 402 |
+
+Limits are positive integers. Table GETs need explicit bounds. Work submission
+stops at per-run or daily thresholds, with a final receipt write allowed after
+a work-budget stop. The total run timeout also caps externally awaited work.
+The adapter does not retry requests. A 402 pauses subsequent tracked runs
+without throttling authorized reads. Absent a successful storage response,
+the independent database and Render gates are still in effect. Resume only
+with a deliberate operator decision: confirm quota headroom, enable the web
+and database switches, then activate only the approved cron jobs.

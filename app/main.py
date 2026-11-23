@@ -14,8 +14,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.collector import collect
 from app.models import AssessmentIn, DecisionIn, LeadIn, RelationIn, ClusterIn, PipelineIn
-from app.store import StoreConflict, StoreUnavailable, get_store
+from app.store import StoreConflict, StoreQuotaRestricted, StoreUnavailable, get_store
 from app.pipeline import run_pipeline
+from app.pipeline_control import (
+    PipelineLimitExceeded, PipelineStopped, require_pipeline_enabled, usage_summary,
+)
 from app.providers import coverage
 from app.search_intake import SearchBatch, import_search_batch
 from app.analysis import EventReview, persist_review
@@ -48,6 +51,8 @@ async def authorize(request: Request, credentials: HTTPAuthorizationCredentials 
     if len(requests) >= 120:
         raise HTTPException(429, "Request limit reached", headers={"Retry-After": "60"})
     requests.append(now)
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        require_pipeline_enabled()
     return "api:shared-key" if valid else "api:search-writer" if is_search_writer else "api:reader"
 
 
@@ -73,7 +78,17 @@ async def boundaries(request: Request, call_next):
 
 @app.exception_handler(StoreUnavailable)
 async def unavailable(request, exc):
-    return JSONResponse({"detail": "Database unavailable or configuration incomplete", "request_id": request.state.request_id}, status_code=503)
+    details = {"detail": "Database unavailable or configuration incomplete", "request_id": request.state.request_id}
+    if isinstance(exc, StoreQuotaRestricted) and request.url.path.endswith("/scheduled"):
+        details["code"] = "storage_quota_restricted"
+    return JSONResponse(details, status_code=503)
+
+
+@app.exception_handler(PipelineStopped)
+@app.exception_handler(PipelineLimitExceeded)
+async def pipeline_unavailable(request, exc):
+    return JSONResponse({"detail": "Pipeline unavailable", "code": str(exc),
+                         "request_id": request.state.request_id}, status_code=503)
 
 
 @app.exception_handler(StoreConflict)
@@ -101,6 +116,13 @@ async def ingest(lead: LeadIn, store, actor):
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/v1/admin/usage")
+async def admin_usage(actor=Depends(authorize)):
+    if actor != "api:shared-key":
+        raise HTTPException(403, "Usage is restricted to the owner")
+    return usage_summary()
 
 
 @app.get("/openapi.json", dependencies=[Depends(authorize)])
@@ -134,7 +156,7 @@ async def list_leads(limit: int = Query(50, ge=1, le=100), before: int | None = 
 
 @app.get("/v1/leads/{lead_id}", dependencies=[Depends(authorize)])
 async def get_lead(lead_id: int, store=Depends(get_store)):
-    rows = await store.rows("leads", filters={"id": f"eq.{lead_id}"})
+    rows = await store.rows("leads", limit=1, filters={"id": f"eq.{lead_id}"})
     if not rows:
         raise HTTPException(404, "Lead not found")
     anchored=await store.rows("assessments",filters={"lead_id":f"eq.{lead_id}"})
@@ -167,7 +189,7 @@ async def cluster_detail(cluster_id: int, store=Depends(get_store)):
     rows=await store.rows("clusters", limit=1, filters={"id":f"eq.{cluster_id}"})
     if not rows:
         raise HTTPException(404,"Cluster not found")
-    links=await store.request("GET","cluster_leads",params={"select":"*","cluster_id":f"eq.{cluster_id}","limit":"100"})
+    links=await store.request("GET","cluster_leads",params={"select":"lead_id","cluster_id":f"eq.{cluster_id}","limit":"100"})
     ids=[r["lead_id"] for r in links]
     observations=await store.rows("leads",limit=100,filters={"id":"in.("+",".join(map(str,ids))+")"}) if ids else []
     reviews=await store.rows("assessments",limit=100,filters={"cluster_id":f"eq.{cluster_id}"})
@@ -191,6 +213,22 @@ async def assessments(limit: int = Query(50, ge=1, le=100), before: int | None =
     return await store.rows("assessments", limit=limit, before=before)
 
 
+@app.get("/v1/assessments/{assessment_id}", dependencies=[Depends(authorize)])
+async def assessment_detail(assessment_id: int, store=Depends(get_store)):
+    rows = await store.rows("assessments", limit=1, filters={"id": f"eq.{assessment_id}"})
+    if not rows:
+        raise HTTPException(404, "Assessment not found")
+    return rows[0]
+
+
+@app.get("/v1/pipeline/runs/{run_id}", dependencies=[Depends(authorize)])
+async def pipeline_run_detail(run_id: int, store=Depends(get_store)):
+    run = await store.rpc("signal_pipeline_detail_v1", {"p_id": run_id})
+    if not run:
+        raise HTTPException(404, "Pipeline run not found")
+    return run
+
+
 @app.get("/v1/collection-runs", dependencies=[Depends(authorize)])
 async def runs(limit: int = Query(50, ge=1, le=100), before: int | None = Query(None, gt=0), store=Depends(get_store)):
     return await store.rows("collection_runs", limit=limit, before=before)
@@ -208,12 +246,26 @@ async def desk_snapshot(store=Depends(get_store)):
               "collection_runs": 50, "activity_baselines": 100, "alert_history": 100}
     values = await asyncio.gather(*(store.rows(table, limit=limit) for table, limit in tables.items()))
     result = dict(zip(tables, values))
-    result["cluster_leads"] = await store.request("GET", "cluster_leads", params={"select": "*", "order": "linked_at.desc", "limit": "500"})
+    result["cluster_leads"] = await store.request("GET", "cluster_leads", params={
+        "select": "cluster_id,lead_id,relationship,rationale,linked_at",
+        "order": "linked_at.desc,cluster_id.desc,lead_id.desc",
+        "limit": "500",
+    })
     result["leads_has_more"] = len(result["leads"]) > 200
     result["leads"] = result["leads"][:200]
     result["limits"] = {**tables, "leads": 200, "cluster_leads": 500}
     result["coverage"] = coverage()
-    result["pipeline_runs"] = await store.rows("pipeline_runs",limit=20)
+    pipeline_runs = await store.rows(
+        "pipeline_runs", limit=20,
+        select="id,run_key,trigger_kind,started_at,finished_at,run_status,attempts,"
+               "providers:details->providers,error:details->error",
+    )
+    result["pipeline_runs"] = []
+    for row in pipeline_runs:
+        summary = dict(row)
+        details = {key: summary.pop(key) for key in ("providers", "error") if key in summary}
+        summary["details"] = {key: value for key, value in details.items() if value is not None}
+        result["pipeline_runs"].append(summary)
     for item in result["coverage"]:
         item["last_run"] = next((r for r in result["collection_runs"] if r["collector"]==item["provider"]),None)
         item["scheduled_collection_observed"] = any(r["trigger_kind"]=="supabase_cron" and any(p["provider"]==item["provider"] and p["status"]=="completed" for p in r.get("details",{}).get("providers",[])) for r in result["pipeline_runs"])
@@ -248,6 +300,7 @@ async def scheduled(value: PipelineIn, credentials: HTTPAuthorizationCredentials
     supplied=credentials.credentials if credentials and credentials.scheme.lower()=="bearer" else ""
     if len(expected)!=64 or not secrets.compare_digest(hashlib.sha256(supplied.encode()).hexdigest(),expected):
         raise HTTPException(401,"Invalid scheduler credential")
+    require_pipeline_enabled()
     result=await run_pipeline(store,ingest,value.run_key,"supabase_cron")
     return JSONResponse(result,status_code=200 if result["run"]["run_status"]=="completed" else 207)
 

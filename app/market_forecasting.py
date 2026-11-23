@@ -13,8 +13,10 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from decimal import Decimal
 
+from app.pipeline_control import pipeline_run
 from app.market_calendar import NY, is_expected_market_session
 from app.market_quotes import configuration
+from app.store import StoreQuotaRestricted, StoreUnavailable
 
 MODEL = 'momentum-1-research-v1'
 CONFIG = {'return_sessions': 1, 'adjustment': 'split', 'probability': None,
@@ -71,7 +73,6 @@ def bar_payload(history: dict) -> list[dict]:
 
 async def capture_price(store, symbol: str) -> dict:
     from app.market_alpaca_history import fetch_historical_equity
-    from app.store import StoreUnavailable
     import httpx
     import asyncio
     cfg = configuration()
@@ -89,15 +90,19 @@ async def capture_price(store, symbol: str) -> dict:
         bars = bar_payload(history)
         # Capture exact retrieved series and server collection time, not a claimed
         # historical first-seen time. The SQL RPC independently dates the receipt.
-        result = await store.rpc('market_capture_forecast_prices_v1', {'p': {
+        result = await store.rpc('market_capture_forecast_prices_receipt_v1', {'p': {
             'symbol': symbol, 'provider': 'alpaca', 'feed': history['feed'],
             'adjustment': history['adjustment'], 'source_url': history['source_url'],
             'bars_sha256': digest(bars), 'input_bars': bars,
             'quality': history['quality'], 'data_delay_minutes': history['data_delay_minutes']}})
-        return {'status': 'CAPTURED', 'capture': result}
+        # The receipt omits an exact copy of the submitted bars. On a conflict
+        # with different stored bars it returns the stored values explicitly.
+        return {'status': 'CAPTURED', 'capture': {'input_bars': bars, **result}}
     except httpx.HTTPStatusError as error:
         return {'status':'PROVIDER_UNAVAILABLE','reason':'Market-data provider rejected the request; no invented close',
           'diagnostic':{'category':'UPSTREAM_HTTP','http_status':error.response.status_code}}
+    except StoreQuotaRestricted:
+        raise
     except StoreUnavailable:
         return {'status':'CAPTURE_STORAGE_UNAVAILABLE','reason':'Price source could not be committed to the immutable capture ledger'}
     except (ValueError, KeyError, TypeError, httpx.HTTPError, asyncio.TimeoutError):
@@ -160,7 +165,8 @@ def evaluate_pair(forecast: dict, capture: dict, now: datetime) -> dict:
         return {'status': 'AWAITING_CLOSE'}
     first = datetime.fromisoformat(capture['captured_at'].replace('Z', '+00:00'))
     if first <= datetime.fromisoformat(forecast['issued_at'].replace('Z', '+00:00')):
-        return {'status': 'MISSING_PRICE', 'reason': 'Outcome must be collected after forecast issuance'}
+        return {'status': 'MISSING_PRICE', 'reason': 'Outcome must be collected after forecast issuance',
+                'capture_eligible': False}
     by_day = {b['session']: b for b in capture['input_bars']}
     base = by_day.get(forecast['reference_session'])
     actual = by_day.get(forecast['target_session'])
@@ -176,6 +182,7 @@ def evaluate_pair(forecast: dict, capture: dict, now: datetime) -> dict:
             'price_return': close/ref-1}
 
 
+@pipeline_run("forecast")
 async def run_forecast_cycle(store, run_key: str, trigger: str) -> dict:
     begin = await store.rpc('market_forecast_run_begin_v1', {'p_key': run_key, 'p_trigger': trigger})
     if not begin['created']:
@@ -185,7 +192,7 @@ async def run_forecast_cycle(store, run_key: str, trigger: str) -> dict:
     captures = {}
     if window.get('eligible'):
         for symbol in LABELS:
-            existing = await store.rows('market_forecasts', limit=1, filters={
+            existing = await store.rows('market_forecasts', select='id', limit=1, filters={
                 'symbol': 'eq.' + symbol, 'target_session': 'eq.' + window['target_session'],
                 'model_version': 'eq.' + MODEL})
             if existing:
@@ -212,30 +219,46 @@ async def run_forecast_cycle(store, run_key: str, trigger: str) -> dict:
                 continue
             rec = await store.rpc('market_issue_forecast_v1', {'p': payload})
             details['issuance'].append({'symbol': symbol, 'status': rec['direction'], 'forecast_id': rec['id']})
-    pending = await store.rpc('market_pending_forecasts_v1', {})
+    pending = await store.rpc('market_pending_forecasts_v2', {})
     for f in pending:
         symbol = f['symbol']
-        if symbol not in captures:
-            captures[symbol] = await capture_price(store, symbol)
-        price = captures[symbol]
-        if f['direction'] == 'ABSTAIN' and not f.get('reference_close'):
+        capture_id = None
+        if f['direction'] == 'ABSTAIN' and f.get('reference_close') is None:
             result = {'status': 'UNSCORABLE_ABSTENTION', 'reason': 'No trustworthy original closing reference'}
-        elif price.get('capture'):
-            result = evaluate_pair(f, price['capture'], clock())
         else:
-            if f.get('previous_target_close') is not None:
-                details['evaluation'].append({'forecast_id':f['id'],'status':'RECHECK_PROVIDER_UNAVAILABLE'})
+            if symbol not in captures:
+                captures[symbol] = await capture_price(store, symbol)
+            price = captures[symbol]
+            if capture := price.get('capture'):
+                result = evaluate_pair(f, capture, clock())
+                if result.get('capture_eligible', True):
+                    capture_id = capture['id']
+            else:
+                result = {'status': 'MISSING_PRICE', 'reason': price.get('reason', price['status'])}
+            if capture_id is None and f.get('previous_target_close') is not None:
+                details['evaluation'].append({'forecast_id': f['id'], 'status': 'RECHECK_PROVIDER_UNAVAILABLE'})
                 continue
-            result = {'status': 'MISSING_PRICE', 'reason': price.get('reason', price['status'])}
+        status = result['status']
+        if status == f.get('last_evaluation_status') and (
+            capture_id == f.get('last_evaluation_capture_id')
+            or (status == 'OBSERVED' and f.get('last_evaluation_target_close') is not None
+                and Decimal(result['target_close']) == Decimal(str(f['last_evaluation_target_close'])))
+        ):
+            # Recheck exact sessions and reference identity before reusing the
+            # committed outcome. A status change still gets a new receipt.
+            details['evaluation'].append({'forecast_id': f['id'], 'status': status, 'reused': True})
+            continue
         rec = await store.rpc('market_evaluate_forecast_v1', {'p_forecast_id': f['id'],
-              'p_capture_id': price.get('capture', {}).get('id'), 'p_status': result['status'],
+              'p_capture_id': capture_id, 'p_status': status,
               'p_reason': result.get('reason', '')})
         details['evaluation'].append({'forecast_id': f['id'], 'status': rec['status']})
     # Research intelligence remains useful when licensed equity data is absent.
     try:
         from app.market_risk import generate_risk_brief
-        research = await generate_risk_brief(store,refresh_sources=True)
+        research = await generate_risk_brief(store, refresh_sources=True, include_brief=False)
         details['risk_intelligence']={'status':research['status'],'brief_id':research['brief_id'],'source_refresh':research['source_refresh']}
+    except StoreQuotaRestricted:
+        raise
     except Exception:
         details['risk_intelligence']={'status':'UNAVAILABLE','reason':'Source-bound briefing did not complete; no successful briefing is implied by the forecast-cycle receipt'}
     finish = await store.rpc('market_forecast_run_finish_v1', {'p_id': begin['id'], 'p_details': details})

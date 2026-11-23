@@ -71,3 +71,48 @@ def test_recent_success_paces_provider_without_network():
     async def forbidden(*args):raise AssertionError('Should not collect')
     result=asyncio.run(provider_run(MastodonDiscovery(),Store(),forbidden))
     assert result['status']=='paced'
+
+
+def test_correlation_batches_existing_semantics_into_one_rpc():
+    from app.pipeline import correlate_and_triage, key
+
+    rows = [
+        {"id": 9, "topic": "shipping", "origin_group": "one briefing",
+         "broad_region": "Europe", "source_platform": "mastodon_public"},
+        {"id": 8, "topic": "shipping", "origin_group": "one briefing",
+         "broad_region": "Europe", "source_platform": "official"},
+        {"id": 7, "topic": "energy", "origin_group": "unknown",
+         "broad_region": "global", "source_platform": "official"},
+        {"id": 6, "topic": "unspecified", "origin_group": "one briefing",
+         "broad_region": "Europe", "source_platform": "mastodon_public"},
+    ]
+
+    class Store:
+        calls = []
+
+        async def rows(self, table, *, select, limit):
+            assert table == "leads" and limit == 300
+            assert "observation" not in select
+            return rows
+
+        async def rpc(self, name, args):
+            self.calls.append(name)
+            assert name == "signal_correlate_batch_v1"
+            assert args["p_relationships"] == [
+                {"lead_id": 8, "other_lead_id": 9, "relation_type": "same_origin",
+                 "rationale": "Recorded origin group matches: one briefing"},
+            ]
+            assert [(item["canonical_key"], item["lead_ids"]) for item in args["p_topics"]] == [
+                ("topic-review:" + key("shipping"), [9, 8]),
+                ("topic-review:" + key("energy"), [7]),
+            ]
+            assert [item["payload"]["lead_id"] for item in args["p_triage"]] == [9]
+            return {"new_same_origin_relations": 0, "new_triage_tasks": 0, "duplicate_correlation_operations": 4}
+
+    store = Store()
+    result = asyncio.run(correlate_and_triage(store))
+    assert store.calls == ["signal_correlate_batch_v1"]
+    assert result["topic_queues"] == 2 and result["duplicate_correlation_operations"] == 4
+    rows.clear()
+    assert asyncio.run(correlate_and_triage(store))["topic_queues"] == 0
+    assert store.calls == ["signal_correlate_batch_v1"]

@@ -5,11 +5,13 @@ import hashlib
 import json
 import httpx
 
+from app.pipeline_control import pipeline_run
 from app.models import AssessmentIn, ClusterIn, RelationIn
 from app.providers import PROVIDERS
 from app.social_recovery import recover_social
 from app.scheduled_synthesis import run_scheduled_synthesis
 from app.claim_review import run_claim_review
+from app.store import StoreConflict, StoreQuotaRestricted
 
 
 def now():return datetime.now(timezone.utc).isoformat()
@@ -18,18 +20,23 @@ def key(value):return hashlib.sha256(json.dumps(value,sort_keys=True,separators=
 
 async def provider_run(provider, store, ingest):
     cap=provider.capabilities
-    prior=await store.rows("collection_runs",limit=1,filters={"collector":"eq."+cap.name,"run_status":"eq.completed"})
+    prior=await store.rows(
+        "collection_runs", limit=1, select="finished_at,cursor:details->cursor",
+        filters={"collector":"eq."+cap.name,"run_status":"eq.completed"},
+    )
     previous=prior[0] if prior else {}
     if previous.get("finished_at") and (datetime.now(timezone.utc)-datetime.fromisoformat(previous["finished_at"].replace("Z","+00:00"))).total_seconds()<cap.min_interval_seconds:
         return {"provider":cap.name,"status":"paced","new_leads":0,"lead_ids":[]}
     run=await store.insert("collection_runs",{"collector":cap.name,"access_limitations":cap.limitations})
     seen=new=0;ids=[];status="completed";error="";details={}
     try:
-        batch=await provider.fetch(previous.get("details",{}).get("cursor",{}))
+        batch=await provider.fetch(previous.get("cursor") or {})
         seen=batch.seen;details={"cursor":batch.cursor,"dropped":batch.dropped,"collection_threshold":"Permitted bounded public metadata/headlines; no corroboration gate"}
         for lead in batch.leads:
             result=await ingest(lead,store,"collector:"+cap.name)
             ids.append(result["lead"]["id"]);new+=int(result["created"])
+    except StoreQuotaRestricted:
+        raise
     except Exception as exc:
         status="partial" if ids else "failed"
         if isinstance(exc,httpx.HTTPStatusError):error=f"Provider returned HTTP {exc.response.status_code}; no restriction bypass attempted"
@@ -41,23 +48,29 @@ async def provider_run(provider, store, ingest):
 
 
 async def correlate_and_triage(store):
-    leads=await store.rows("leads",limit=300)
-    relevant=[l for l in leads if l.get("provenance",{}).get("topic") not in (None,"unspecified")]
-    groups={};origins={};links=0;triage=0
+    leads=await store.rows(
+        "leads", limit=300,
+        select="id,broad_region,source_platform,topic:provenance->>topic,origin_group:provenance->>origin_group",
+    )
+    relevant=[lead for lead in leads if lead.get("topic") not in (None,"unspecified")]
+    groups={};origins={}
     for lead in relevant:
-        p=lead["provenance"];groups.setdefault(p["topic"],[]).append(lead)
-        origin=p.get("origin_group","unknown")
+        groups.setdefault(lead["topic"],[]).append(lead)
+        origin=lead.get("origin_group") or "unknown"
         if origin!="unknown" and not origin.startswith("UN News;"):origins.setdefault(origin,[]).append(lead)
+    relationships = []
     for origin,items in origins.items():
         for other in items[1:]:
             a,b=sorted([items[0]["id"],other["id"]])
             payload=RelationIn(lead_id=a,other_lead_id=b,relation_type="same_origin",rationale="Recorded origin group matches: "+origin).model_dump()
-            r=await store.rpc("signal_relation_v1",{"payload":payload,"p_actor":"pipeline:origin-trace"});links+=int(r["created"])
+            relationships.append(payload)
+    topics = []
     for topic,items in groups.items():
         payload=ClusterIn(canonical_key="topic-review:"+key(topic),title="Topic review: "+topic,broad_region=items[0]["broad_region"],
             scenario="Automated topic queue only. Group membership is not evidence of a shared event, corroboration or escalation.",
             competing_explanations="Unrelated events, reposts, commentary or routine conditions; analyst review required.",lead_ids=[l["id"] for l in items[:100]]).model_dump()
-        await store.rpc("signal_cluster_v1",{"payload":payload,"p_actor":"pipeline:topic-review"})
+        topics.append(payload)
+    triage_tasks = []
     for lead in [l for l in relevant if l["source_platform"]=="mastodon_public"][:3]:
         payload=AssessmentIn(lead_id=lead["id"],assessment_origin="automated_triage",hypothesis_key="needs-source-review-v1",
             scenario="Public-social discovery requires original-source review; no event conclusion",confidence="low",
@@ -67,14 +80,46 @@ async def correlate_and_triage(store):
             analysis_threshold="Single public lead is sufficient for triage. Corroboration is not required to retain it.",
             source_limitations="Post text/media were not retained or inspected by the collector; no event or escalation assessment",
             strengthening_conditions="A permitted original-source inspection and documented provenance may support a later analyst assessment").model_dump(mode="json")
-        r=await store.rpc("signal_record_v1",{"p_kind":"assessment","payload":payload,"p_key":key(payload),"p_actor":"pipeline:automated-triage"});triage+=int(r["created"])
-    return {"topic_queues":len(groups),"new_same_origin_relations":links,"new_triage_tasks":triage,"notification_decision":"No notification: analyst event/impact threshold not established"}
+        triage_tasks.append({"request_key": key(payload), "payload": payload})
+    counts = {"new_same_origin_relations": 0, "new_triage_tasks": 0, "duplicate_correlation_operations": 0}
+    if topics:
+        counts = await store.rpc("signal_correlate_batch_v1", {
+            "p_topics": topics, "p_relationships": relationships, "p_triage": triage_tasks,
+        })
+    return {"topic_queues":len(groups), **counts,
+            "notification_decision":"No notification: analyst event/impact threshold not established"}
 
 
+def split_run_details(details):
+    """Keep pacing metadata inline and archive the versioned synthesis arrays."""
+    analysis = details["analysis"]
+    synthesis = analysis.get("investigation_synthesis")
+    if synthesis is None:
+        return details, [], []
+    captured_at = synthesis["captured_at"]
+    packets = []
+    for packet in synthesis["packets"]:
+        if packet["captured_at"] != captured_at:
+            raise ValueError("Inconsistent synthesis capture time")
+        packets.append({key: value for key, value in packet.items() if key != "captured_at"})
+    stored_synthesis = {
+        key: value for key, value in synthesis.items() if key not in {"packets", "dispositions"}
+    }
+    stored_synthesis["artifacts_version"] = 1
+    stored = {**details, "analysis": {**analysis, "investigation_synthesis": stored_synthesis}}
+    return stored, packets, synthesis["dispositions"]
+
+
+@pipeline_run("collection")
 async def run_pipeline(store,ingest,run_key,trigger):
     lease=await store.rpc("signal_pipeline_claim_v1",{"p_key":run_key,"p_trigger":trigger})
-    if not lease["claimed"]:return {"duplicate":True,"run":lease["run"]}
-    run=lease["run"];results=[];analysis={};status="completed";error=""
+    run = lease["run"]
+    if not lease["claimed"]:
+        synthesis = run.get("details", {}).get("analysis", {}).get("investigation_synthesis", {})
+        if synthesis.get("artifacts_version") == 1:
+            run = await store.rpc("signal_pipeline_detail_v1", {"p_id": run["id"]})
+        return {"duplicate": True, "run": run}
+    results=[];analysis={};status="completed";error=""
     try:
         # Sequential provider pacing bounds both outbound calls and database concurrency.
         async with asyncio.timeout(150):
@@ -87,8 +132,16 @@ async def run_pipeline(store,ingest,run_key,trigger):
             if social["write_failures"]:
                 status = "partial"
         if any(r["status"] in ("failed","partial") for r in results):status="partial"
+    except StoreQuotaRestricted:
+        raise
     except Exception:
         status="partial" if results else "failed";error="Pipeline did not complete; inspect run history and provider limitations"
     finished={"finished_at":now(),"run_status":status,"details":{"providers":results,"analysis":analysis,"error":error}}
-    await store.patch("pipeline_runs",run["id"],finished)
+    stored, packets, dispositions = split_run_details(finished["details"])
+    committed = await store.rpc("signal_pipeline_finish_v1", {
+        "p_id": run["id"], "p_attempt": run["attempts"], "p_finished_at": finished["finished_at"],
+        "p_status": status, "p_details": stored, "p_packets": packets, "p_dispositions": dispositions,
+    })
+    if not committed:
+        raise StoreConflict()
     return {"duplicate":False,"run":{**run,**finished}}

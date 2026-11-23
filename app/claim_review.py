@@ -130,13 +130,15 @@ async def run_claim_review(store, synthesis, run_id):
     if not key:
         return {"status": "credential_missing", "reason": "Set the Render OpenAI API credential."}
 
-    history = await store.rows("pipeline_runs", limit=1, before=run_id, filters={
-        "select": "id,review:details->analysis->claim_review",
-        "details->analysis->claim_review->last_attempt_at": "not.is.null",
-    })
-    prior = history[0]["review"] if history else {}
+    history = await store.rows(
+        "pipeline_runs", limit=1, before=run_id,
+        select="last_attempt_at:details->analysis->claim_review->last_attempt_at,"
+               "handled:details->analysis->claim_review->handled",
+        filters={"details->analysis->claim_review->last_attempt_at": "not.is.null"},
+    )
+    prior = history[0] if history else {}
     last = prior.get("last_attempt_at")
-    handled = dict(prior.get("handled", {}))
+    handled = dict(prior.get("handled") or {})
     state = {"last_attempt_at": last, "handled": handled, "model": MODEL, "mode": mode}
     now = datetime.now(timezone.utc)
     if last and now - datetime.fromisoformat(last) < MODEL_INTERVAL:

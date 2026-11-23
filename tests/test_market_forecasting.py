@@ -61,7 +61,7 @@ class FakeStore:
     async def rpc(self,name,body):
         if name=='market_public_forecasts_v1':return []
         if name=='market_forecast_run_begin_v1':return {'id':1,'created':True}
-        if name=='market_pending_forecasts_v1':return []
+        if name=='market_pending_forecasts_v2':return []
         if name=='market_forecast_run_finish_v1':return {'finished_at':'2026-11-06T04:00:00Z'}
         raise AssertionError(name)
     async def rows(self,*args,**kwargs):return []
@@ -118,3 +118,27 @@ def test_rechecks_wait_during_partial_delayed_daily_bar_window(monkeypatch):
     result=asyncio.run(m.capture_price(None,'SPY'))
     assert result['status']=='AWAITING_DELAYED_CLOSE'
     assert 'capture' not in result
+
+
+def test_price_receipt_does_not_echo_unchanged_bars(monkeypatch):
+    from types import SimpleNamespace
+    from app import market_alpaca_history
+
+    monkeypatch.setattr(m, 'configuration', lambda: {'configured': True, 'historical_consolidated': True})
+    monkeypatch.setattr(m, 'clock', lambda: datetime.fromisoformat('2026-11-06T23:00:00+00:00'))
+    bar = SimpleNamespace(session=date(2026, 11, 6), open=100, high=102, low=99, close=101)
+
+    async def fetch(_symbol, *, adjustment):
+        return {'status': 'RESEARCH_ONLY', 'bars': [bar], 'feed': 'sip', 'adjustment': adjustment,
+                'source_url': 'https://data.alpaca.markets/v2/stocks/SPY/bars', 'quality': {}, 'data_delay_minutes': 16}
+
+    monkeypatch.setattr(market_alpaca_history, 'fetch_historical_equity', fetch)
+
+    class CaptureStore:
+        async def rpc(self, name, args):
+            assert name == 'market_capture_forecast_prices_receipt_v1'
+            assert args['p']['bars_sha256'] == m.digest(args['p']['input_bars'])
+            return {'id': 1, 'captured_at': '2026-11-06T23:00:00Z'}
+
+    result = asyncio.run(m.capture_price(CaptureStore(), 'SPY'))
+    assert result['capture']['input_bars'][0]['close'] == '101'

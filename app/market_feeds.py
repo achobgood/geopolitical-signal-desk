@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import httpx
 from defusedxml import ElementTree
 
+from app.pipeline_control import pipeline_run
 from app.market import MarketObservation, expected_completed_market_session
 
 TREASURY_URL_TEMPLATE = (
@@ -211,6 +212,7 @@ def as_observation(reading: SourceReading, captured: datetime) -> MarketObservat
     )
 
 
+@pipeline_run("market_feed")
 async def run_market_feed(store, run_key: str, trigger: str) -> dict:
     """Run all scheduled first-party sources. Partial failures remain explicit."""
     claim = await store.rpc("market_feed_claim_v1", {"p_key": run_key, "p_trigger": trigger})

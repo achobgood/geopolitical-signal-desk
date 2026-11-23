@@ -1,7 +1,5 @@
 name: Live Market Desk Smoke Test
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read

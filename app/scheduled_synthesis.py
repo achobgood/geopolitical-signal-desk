@@ -6,8 +6,10 @@ from app.investigation_packets import build_packet
 
 MAX_INVESTIGATIONS = 24
 MAX_EVIDENCE = 100
-
-
+ASSESSMENT_ANALYSIS_FIELDS = (
+    "as_of", "assessment_origin", "hypothesis_key", "evidence",
+    "strengthening_conditions", "falsification_criteria",
+)
 def compare_packet(packet, previous, assessed_ids, metadata_only_ids):
     """Only a committed assessment can change a published hypothesis."""
     versions = {a["id"] for a in packet["prior_assessments"]}
@@ -53,36 +55,33 @@ def compare_packet(packet, previous, assessed_ids, metadata_only_ids):
 
 async def run_scheduled_synthesis(store, run_id):
     captured_at = datetime.now(timezone.utc).isoformat()
-    past = await store.rows("pipeline_runs", limit=1, before=run_id,
-                            filters={"run_status":"eq.completed", "details->analysis->investigation_synthesis":"not.is.null"})
-    previous = next((r["details"]["analysis"]["investigation_synthesis"]["dispositions"]
-                     for r in past if r.get("details", {}).get("analysis", {}).get("investigation_synthesis")), [])
+    previous = await store.rpc("signal_pipeline_synthesis_baseline_v1", {"p_before": run_id}) or []
     baselines = {r["cluster_id"]: r for r in previous}
     clusters = await store.rows("clusters", limit=MAX_INVESTIGATIONS + 1,
+                                select="id,canonical_key,title,broad_region,scenario",
                                 filters={"canonical_key":"like.event-review:*"})
     semaphore = asyncio.Semaphore(4)
 
     async def investigate(cluster):
         async with semaphore:
-            cluster_filter = {"cluster_id": f"eq.{cluster['id']}"}
-            links, versions = await asyncio.gather(
-                store.request("GET", "cluster_leads", params={
-                    **cluster_filter, "select":"lead_id,rationale", "order":"lead_id.desc", "limit":str(MAX_EVIDENCE + 1),
-                }),
-                store.rows("assessments", limit=MAX_EVIDENCE + 1, filters=cluster_filter),
-            )
-            ids = [link["lead_id"] for link in links[:MAX_EVIDENCE]]
-            leads = await store.rows("leads", limit=MAX_EVIDENCE, filters={
-                "id":"in.(" + ",".join(map(str, ids)) + ")",
-            }) if ids else []
+            inputs = await store.rpc("signal_investigation_inputs_v1", {"p_cluster_id": cluster["id"]})
+            links, versions, leads = inputs["links"], inputs["versions"], inputs["leads"]
             truncated = len(links) > MAX_EVIDENCE or len(versions) > MAX_EVIDENCE
-            assessed = {e["lead_id"] for a in versions[:MAX_EVIDENCE]
+            packet_versions = [
+                {
+                    "id": row["id"], "scenario": row["scenario"], "confidence": row["confidence"],
+                    "rationale": row["rationale"], "created_at": row.get("created_at"),
+                    "analysis": {key: row[key] for key in ASSESSMENT_ANALYSIS_FIELDS if row.get(key) is not None},
+                }
+                for row in versions[:MAX_EVIDENCE]
+            ]
+            assessed = {e["lead_id"] for a in packet_versions
                         if (a.get("analysis") or {}).get("assessment_origin") not in {"automated_triage", "historical_summary"}
                         for e in (a.get("analysis") or {}).get("evidence", []) if e.get("lead_id")}
             metadata = {lead["id"] for lead in leads if lead["source_platform"] == "mastodon_public"
                         and (lead.get("provenance") or {}).get("content_access") == "metadata_only"}
             packet = build_packet({
-                "cluster": cluster, "assessments": versions[:MAX_EVIDENCE], "observations": leads,
+                "cluster": cluster, "assessments": packet_versions, "observations": leads,
                 "limitations": "Bounded stored evidence and assessment history. Claims retain their recorded status.",
             }, [], captured_at)
             packet["open_questions"] = list(dict.fromkeys(

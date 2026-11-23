@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 import httpx
 from defusedxml import ElementTree
 
+from app.pipeline_control import pipeline_run
 from app.models import LeadIn, Provenance
 
 FEED_URL = "https://www.federalreserve.gov/feeds/press_all.xml"
@@ -70,6 +71,7 @@ class FederalReserveProvider:
         return parse_feed(bytes(data))
 
 
+@pipeline_run("federal_reserve")
 async def collect(store, ingest, provider=None):
     provider = provider or FederalReserveProvider()
     run = await store.insert("collection_runs", {"collector": provider.name,

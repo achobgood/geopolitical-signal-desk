@@ -22,6 +22,7 @@ from app.trade_synthesis import TradeSynthesisRequest
 from app.trade_research import ResearchRequest
 from app.trade_orchestrator import AutoTradeRequest
 from app.store import get_store
+from app.pipeline_control import require_pipeline_enabled
 
 PUBLIC_REQUESTS = deque()
 
@@ -560,6 +561,7 @@ def register_market_routes(app, authorize, scheduler_bearer):
             hashlib.sha256(supplied.encode()).hexdigest(), expected
         ):
             raise HTTPException(401, "Invalid scheduler credential")
+        require_pipeline_enabled()
         return await run_market_feed(store, value.run_key, "supabase_cron")
 
 

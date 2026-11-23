@@ -212,7 +212,7 @@ async def _geopolitical_market_context(store,now):
     return result
 
 
-async def generate_risk_brief(store, *, refresh_sources=True,force=False):
+async def generate_risk_brief(store, *, refresh_sources=True, force=False, include_brief=True):
     now=datetime.now(timezone.utc);source_results=[]
     if refresh_sources:
         from app.market_macro import refresh_macro
@@ -234,6 +234,10 @@ async def generate_risk_brief(store, *, refresh_sources=True,force=False):
     failed=[x['provider'] for x in health if x['status']=='UNAVAILABLE']
     report['missing_inputs'] += [x+': latest retrieval failed; any retained values remain explicitly dated' for x in failed]
     report['source_signature']=fingerprint({'evidence':report['source_signature'],'retrieval_health':[(x['provider'],x['status'])for x in health]})
-    receipt=await store.rpc('market_record_risk_brief_v1',{'p':report})
-    return {'status':'SOURCE_BOUND_RESEARCH','brief_id':receipt['id'],'recorded_at':receipt['generated_at'],
-      'brief':receipt['payload'],'source_refresh':source_results,'execution_enabled':False}
+    recorder = 'market_record_risk_brief_v1' if include_brief else 'market_record_risk_brief_receipt_v1'
+    receipt = await store.rpc(recorder, {'p': report})
+    result = {'status': 'SOURCE_BOUND_RESEARCH', 'brief_id': receipt['id'], 'recorded_at': receipt['generated_at'],
+              'source_refresh': source_results, 'execution_enabled': False}
+    if include_brief:
+        result['brief'] = receipt['payload']
+    return result

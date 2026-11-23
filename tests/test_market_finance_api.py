@@ -40,3 +40,21 @@ def test_natural_language_ticker_selection_never_silently_uses_a_conflicting_def
     assert ResearchRequest(question='Analyze Cisco').ticker=='CSCO'
     with pytest.raises(ValueError):ResearchRequest(ticker='NVDA',question='Analyze CSCO')
     with pytest.raises(ValueError):ResearchRequest(question='Compare NVDA and CSCO')
+
+
+def test_finance_pause_keeps_authorized_reads(monkeypatch):
+    monkeypatch.setenv("PIPELINE_ENABLED", "false")
+    fake = Store()
+    app.dependency_overrides[get_store] = lambda: fake
+    FINANCE_ATTEMPTS.clear()
+    try:
+        with TestClient(app) as client:
+            auth = {"Authorization": "Bearer " + KEY}
+            result = client.post("/v1/market/finance/research", headers=auth, json={"ticker": "NVDA"})
+            assert result.status_code == 503 and result.json()["code"] == "pipeline_disabled"
+            assert client.get("/v1/market/finance/portfolio", headers=auth).status_code == 200
+        assert [name for name, _ in fake.calls] == [
+            "market_finance_authorize_v1", "market_finance_authorize_v1", "market_portfolio_latest_v1"
+        ]
+    finally:
+        app.dependency_overrides.clear()

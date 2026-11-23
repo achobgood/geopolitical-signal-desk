@@ -74,12 +74,19 @@ class Store:
 def test_sec_source_ingest_and_idempotency_keys_are_stable(monkeypatch):
     monkeypatch.setenv("SEC_USER_AGENT", "Signal Desk Ops admin@example.com")
     import app.market_sec as module
+
+    class FixtureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 5, 19, tzinfo=timezone.utc).astimezone(tz)
+
     async def fake(url, agent):
         if "company_tickers" in url:
             return index_fixture()
         return filing_fixture()
     async def zero_sleep(seconds): return None
     monkeypatch.setattr(module, "sec_json", fake)
+    monkeypatch.setattr(module, "datetime", FixtureClock)
     monkeypatch.setattr(module.asyncio, "sleep", zero_sleep)
     store = Store()
     result = asyncio.run(collect_sec_filings(store))

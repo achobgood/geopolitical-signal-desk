@@ -3,10 +3,11 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime,timezone,timedelta
 import hashlib,time
-from fastapi import Depends,HTTPException,Query
+from fastapi import Depends,HTTPException,Query,Request
 from pydantic import Field,model_validator
 from app.models import StrictModel,PipelineIn
 from app.store import get_store
+from app.pipeline_control import require_pipeline_enabled
 from app.market_sec import SEC_TICKERS
 from app.market_portfolio import ManualPortfolio,PortfolioSave,PortfolioAnalyze,analyze_portfolio
 
@@ -36,7 +37,7 @@ class ResearchRequest(StrictModel):
 
 
 def register_research_routes(app,authorize,bearer):
-    async def finance(credentials=Depends(bearer),store=Depends(get_store)):
+    async def finance(request:Request,credentials=Depends(bearer),store=Depends(get_store)):
         now=time.monotonic()
         while FINANCE_ATTEMPTS and FINANCE_ATTEMPTS[0]<now-60:FINANCE_ATTEMPTS.popleft()
         if len(FINANCE_ATTEMPTS)>=90:raise HTTPException(429,'Private research request limit reached')
@@ -46,6 +47,8 @@ def register_research_routes(app,authorize,bearer):
         result=await store.rpc('market_finance_authorize_v1',{'p_hash':hashlib.sha256(supplied.encode()).hexdigest()})
         if not result.get('configured'):raise HTTPException(503,'Owner-private financial research is not configured')
         if result.get('valid')is not True:raise HTTPException(401,'Dedicated owner-finance authorization required')
+        if request.method != 'GET':
+            require_pipeline_enabled()
         return 'owner_finance'
 
     async def market_context(store):

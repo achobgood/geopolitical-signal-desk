@@ -11,6 +11,7 @@ from typing import Literal
 
 from app.models import StrictModel, PipelineIn
 from app.store import get_store
+from app.pipeline_control import require_pipeline_enabled
 from app.market_forecasting import run_forecast_cycle, public_forecasts, summarize_performance, summarize_issuance_coverage, clock
 
 
@@ -75,6 +76,7 @@ def register_forecast_routes(app, authorize, bearer):
         supplied=credentials.credentials if credentials and credentials.scheme.lower()=='bearer' else ''
         if len(expected)!=64 or not secrets.compare_digest(hashlib.sha256(supplied.encode()).hexdigest(),expected):
             raise HTTPException(401,'Invalid scheduler credential')
+        require_pipeline_enabled()
         return await run_forecast_cycle(store,value.run_key,'supabase_cron')
 
     @app.get('/v1/market/experiments',dependencies=[Depends(authorize)])

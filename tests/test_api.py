@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app, requests
-from app.store import Store, StoreUnavailable, get_store
+from app.store import Store, StoreQuotaRestricted, StoreUnavailable, get_store
 
 AUTH = {"Authorization": "Bearer " + "test-only-key-" * 4}
 LEAD = {"source_url": "https://example.org/public/post/one", "source_platform": "public_social",
@@ -110,6 +110,34 @@ def test_size_and_pagination_bounds(client):
     assert client.fake.calls[-1][1]["before"] == 5
 
 
+def test_keyset_pages_are_stable_when_new_leads_arrive(client, monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://uzqpndpuqubfygjwnhiv.supabase.co")
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "sb_secret_test")
+    lead_ids = [10, 11, 12]
+
+    def page(request):
+        assert request.url.path == "/rest/v1/leads"
+        assert request.url.params["order"] == "id.desc"
+        assert request.url.params["limit"] == "2"
+        assert "offset" not in request.url.params
+        cursor = request.url.params.get("id")
+        if cursor is not None:
+            assert cursor == "lt.11"
+        ids = [lead_id for lead_id in sorted(lead_ids, reverse=True)
+               if cursor is None or lead_id < int(cursor.removeprefix("lt."))]
+        return httpx.Response(200, json=[{"id": lead_id} for lead_id in ids[:2]])
+
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(page)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=transport, **kwargs))
+    app.dependency_overrides[get_store] = Store
+    first = client.get("/v1/leads?limit=2", headers=AUTH)
+    assert first.status_code == 200 and first.json() == [{"id": 12}, {"id": 11}]
+    lead_ids.append(13)
+    second = client.get("/v1/leads?limit=2&before=11", headers=AUTH)
+    assert second.status_code == 200 and second.json() == [{"id": 10}]
+
+
 def test_security_headers_and_no_public_docs(client):
     r = client.get("/health")
     assert r.headers["cache-control"] == "no-store"
@@ -180,6 +208,76 @@ def test_snapshot_does_not_invent_scenarios(client):
     assert r.json()["coverage"][0]["schedule_verified"] is False
 
 
+def test_snapshot_projects_run_status_and_detail_remains_available(client):
+    details = {"providers": [{"provider": "example", "status": "completed"}],
+               "error": "", "analysis": {"retained": "complete historical synthesis"}}
+    row = {"id": 7, "trigger_kind": "supabase_cron", "run_status": "completed"}
+
+    class SnapshotStore(FakeStore):
+        async def rows(self, table, **kwargs):
+            self.calls.append((table, kwargs))
+            if table != "pipeline_runs":
+                return []
+            assert kwargs["limit"] == 20
+            assert "providers:details->providers" in kwargs["select"]
+            assert "error:details->error" in kwargs["select"]
+            assert "analysis" not in kwargs["select"]
+            return [{**row, "providers": details["providers"], "error": ""}]
+
+        async def rpc(self, name, payload):
+            assert name == "signal_pipeline_detail_v1"
+            return {**row, "details": details} if payload == {"p_id": 7} else None
+
+    app.dependency_overrides[get_store] = SnapshotStore
+    results = client.get("/v1/desk/snapshot", headers=AUTH).json()["pipeline_runs"]
+    assert results == [{**row, "details": {"providers": details["providers"], "error": ""}}]
+    assert client.get("/v1/pipeline/runs/7").status_code == 401
+    assert client.get("/v1/pipeline/runs/7", headers=AUTH).json() == {**row, "details": details}
+    assert client.get("/v1/pipeline/runs/8", headers=AUTH).status_code == 404
+
+
+def test_store_patch_does_not_download_unchanged_record(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://uzqpndpuqubfygjwnhiv.supabase.co")
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "sb_secret_test")
+    original = httpx.AsyncClient
+
+    async def handle(request):
+        assert request.method == "PATCH"
+        assert request.url.params["id"] == "eq.7"
+        assert request.headers["Prefer"] == "return=minimal"
+        assert json.loads(request.content) == {"run_status": "completed"}
+        return httpx.Response(204)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handle), **kw))
+    assert asyncio.run(Store().patch("pipeline_runs", 7, {"run_status": "completed"})) is None
+
+
+def test_quota_failure_is_reported_to_scheduler_without_detail_or_retry(client, monkeypatch):
+    import hashlib
+
+    monkeypatch.setenv("SUPABASE_URL", "https://uzqpndpuqubfygjwnhiv.supabase.co")
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "sb_secret_test")
+    token = "test-scheduler-quota-only-" * 3
+    monkeypatch.setenv("SIGNAL_DESK_SCHEDULER_KEY_SHA256", hashlib.sha256(token.encode()).hexdigest())
+    original = httpx.AsyncClient
+    requests = []
+
+    async def handle(request):
+        requests.append(request.url.path)
+        return httpx.Response(402, json={"secret_details": "not returned"})
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(handle), **kwargs))
+    with pytest.raises(StoreQuotaRestricted):
+        asyncio.run(Store().rpc("signal_ready_v1", {}))
+    app.dependency_overrides[get_store] = Store
+    response = client.post("/v1/pipeline/scheduled", headers={"Authorization": "Bearer " + token},
+                           json={"run_key": "test:quota"})
+    assert requests == ["/rest/v1/rpc/signal_ready_v1"]
+    assert response.status_code == 503
+    assert response.json()["code"] == "storage_quota_restricted"
+    assert "secret_details" not in response.text
+
+
 def test_scheduler_credential_has_no_general_api_access(client,monkeypatch):
     import hashlib
     token='test-scheduler-only-'*3
@@ -226,3 +324,58 @@ def test_review_routes_remain_protected_and_missing_evidence_is_not_silently_cre
     assert client.post('/v1/reviews',json=review_payload()).status_code==401
     assert client.post('/v1/reviews',headers={'Authorization':'Bearer '+token},json=review_payload()).status_code==403
     assert client.post('/v1/reviews',headers=AUTH,json=review_payload()).status_code==409
+
+
+def test_stopped_pipeline_blocks_authenticated_writes_preserves_reads(client, monkeypatch):
+    import hashlib
+
+    monkeypatch.delenv("PIPELINE_ENABLED")
+    writer = "private-search-intake-test-key"
+    scheduler = "private-scheduler-only-test-key"
+    monkeypatch.setenv("SIGNAL_DESK_SEARCH_WRITER_KEY_SHA256",
+                       hashlib.sha256(writer.encode()).hexdigest())
+    monkeypatch.setenv("SIGNAL_DESK_SCHEDULER_KEY_SHA256",
+                       hashlib.sha256(scheduler.encode()).hexdigest())
+    for path, token in (
+        ("/v1/leads", AUTH["Authorization"]),
+        ("/v1/search-intake", "Bearer " + writer),
+        ("/v1/pipeline/scheduled", "Bearer " + scheduler),
+        ("/v1/market/feeds/scheduled", "Bearer " + scheduler),
+        ("/v1/market/forecasts/scheduled", "Bearer " + scheduler),
+    ):
+        assert client.post(path, json={"run_key": "paused:run"}).status_code == 401
+        response = client.post(path, headers={"Authorization": token}, json={"run_key": "paused:run"})
+        assert response.status_code == 503
+        assert response.json()["code"] == "pipeline_disabled"
+    assert not client.fake.calls
+    assert client.get("/health").status_code == 200
+    assert client.get("/ready", headers=AUTH).status_code == 200
+    assert client.get("/v1/leads", headers=AUTH).status_code == 200
+    assert client.get("/v1/admin/usage", headers=AUTH).json()["pipeline_enabled"] is False
+
+
+def test_admin_usage_and_body_size_use_streamed_bytes(client, monkeypatch):
+    import hashlib
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"[{}]"
+            yield b"          "
+
+    monkeypatch.setenv("SUPABASE_URL", "https://uzqpndpuqubfygjwnhiv.supabase.co")
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "sb_secret_test")
+    monkeypatch.setenv("SIGNAL_DESK_MAX_RESPONSE_BYTES", "5")
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=Stream()))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=transport, **kwargs))
+    app.dependency_overrides[get_store] = Store
+    response = client.get("/v1/leads", headers=AUTH)
+    assert response.status_code == 503 and response.json()["code"] == "storage_response_limit"
+
+    reader = "test-only-read-token"
+    monkeypatch.setenv("SIGNAL_DESK_READ_KEY_SHA256", hashlib.sha256(reader.encode()).hexdigest())
+    assert client.get("/v1/admin/usage", headers={"Authorization": "Bearer " + reader}).status_code == 403
+    usage = client.get("/v1/admin/usage", headers=AUTH).json()
+    assert usage["response_bytes"] == usage["decoded_bytes"] == 14
+    assert usage["endpoints"]["leads"] == {"requests": 1, "response_bytes": 14}
+    assert usage["statuses"] == {"200": 1}

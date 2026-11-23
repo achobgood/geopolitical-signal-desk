@@ -1,7 +1,5 @@
 name: Live Official Cboe Quantitative Acceptance
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
